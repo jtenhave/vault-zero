@@ -7,7 +7,7 @@ import (
 )
 
 func NewS3Client(ctx context.Context, accessKey string, secretAccessKey string) (*s3.Client, error) {
-	cfg, err := loadConfig(ctx, accessKey, secretAccessKey)
+	cfg, err := NewAWSConfig(ctx, accessKey, secretAccessKey)
 	if err != nil {
 		return nil, err
 	}

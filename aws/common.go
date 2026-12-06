@@ -11,7 +11,7 @@ import (
 
 const awsRegion = "us-west-2"
 
-func loadConfig(ctx context.Context, accessKey string, secretAccessKey string) (*aws.Config, error) {
+func NewAWSConfig(ctx context.Context, accessKey string, secretAccessKey string) (*aws.Config, error) {
 	cfg, err := config.LoadDefaultConfig(ctx,
 		config.WithRegion(awsRegion),
 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(accessKey, secretAccessKey, "")),

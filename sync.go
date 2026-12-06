@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/google/uuid"
 	vzaws "github.com/jtenhave/vaultzero/aws"
 	"github.com/jtenhave/vaultzero/filemetadata"
@@ -25,6 +27,7 @@ import (
 type syncState struct {
 	archiveID            string
 	s3Client             *s3.Client
+	transferManager      *transfermanager.Client
 	bucketName           string
 	rootPath             string
 	manifest             *Manifest
@@ -33,6 +36,13 @@ type syncState struct {
 	foundKeysLock        sync.RWMutex
 	fileMetadataProvider filemetadata.FileMetadataProvider
 	processChannel       chan string
+}
+
+type uploadProgressLogger struct {
+    filePath     string
+    workerID     int
+    lastLogTime  time.Time
+    mu           sync.Mutex
 }
 
 func Sync(ctx context.Context, rawRootFolder string) (err error) {
@@ -62,6 +72,16 @@ func Sync(ctx context.Context, rawRootFolder string) (err error) {
 		return fmt.Errorf("sync: failed to create S3 client: %w", err)
 	}
 
+	awsConfig, err := vzaws.NewAWSConfig(ctx, settingsFileData.AccessKey, settingsFileData.SecretAccessKey)
+	if err != nil {
+		return fmt.Errorf("sync: failed to create AWS config: %w", err)
+	}
+
+	transferManager := transfermanager.NewFromConfig(*awsConfig, func(o *transfermanager.Options) {
+		o.PartSizeBytes = 16 * 1024 * 1024 // 16 MiB parts (default is 8 MiB)
+		o.Concurrency = 10
+	})
+
 	fileMetadataProvider, err := filemetadata.GetFileMetaDataProvider(rootFolder)
 	if err != nil {
 		return fmt.Errorf("sync: failed to get file metadata provider: %w", err)
@@ -72,6 +92,7 @@ func Sync(ctx context.Context, rawRootFolder string) (err error) {
 	syncState := &syncState{
 		archiveID:            archiveFileData.ID,
 		s3Client:             s3Client,
+		transferManager:      transferManager,
 		bucketName:           settingsFileData.BucketName,
 		rootPath:             rootFolder,
 		foundKeys:            make(map[string]bool),
@@ -290,14 +311,22 @@ func (syncState *syncState) processFile(ctx context.Context, filePath string, wo
 		}
 		defer file.Close()
 
-		_, err = syncState.s3Client.PutObject(ctx, &s3.PutObjectInput{
+		progressLogger := &uploadProgressLogger{
+			filePath:    filePath,
+			workerID:    workerID,
+			lastLogTime: time.Now(),
+		}
+
+		_, err = syncState.transferManager.UploadObject(ctx, &transfermanager.UploadObjectInput{
 			Bucket:       aws.String(syncState.bucketName),
 			Key:          aws.String(getArchiveFileKey(syncState.archiveID, vaultZeroID)),
 			Body:         file,
 			StorageClass: types.StorageClassDeepArchive,
+		}, func(o *transfermanager.Options) {
+			 o.ObjectProgressListeners.Register(progressLogger)
 		})
 		if err != nil {
-			return fmt.Errorf("sync.processFile: failed to put object: %s error: %w", filePath, err)
+			return fmt.Errorf("sync.processFile: failed to upload object: %s error: %w", filePath, err)
 		}
 
 		log.Printf("sync.processFile: finished upload of file: %s on worker ID: %d", filePath, workerID)
@@ -331,6 +360,22 @@ func (syncState *syncState) processFile(ctx context.Context, filePath string, wo
 	}
 
 	return nil
+}
+
+func (l *uploadProgressLogger) OnObjectBytesTransferred(ctx context.Context, e *transfermanager.ObjectBytesTransferredEvent) {
+    l.mu.Lock()
+    defer l.mu.Unlock()
+
+    if time.Since(l.lastLogTime) > 10*time.Second && e.TotalBytes > 0 {
+        l.lastLogTime = time.Now()
+
+        log.Printf(
+            "sync.processFile: uploading file: %s on worker ID: %d progress: %.1f%%",
+            l.filePath,
+            l.workerID,
+            float64(e.BytesTransferred)/float64(e.TotalBytes)*100,
+        )
+    }
 }
 
 func (syncState *syncState) toVaultPath(filePath string) string {

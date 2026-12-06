@@ -7,7 +7,7 @@ import (
 )
 
 func NewSTSClient(ctx context.Context, accessKey string, secretAccessKey string) (*sts.Client, error) {
-	cfg, err := loadConfig(ctx, accessKey, secretAccessKey)
+	cfg, err := NewAWSConfig(ctx, accessKey, secretAccessKey)
 
 	if err != nil {
 		return nil, err
